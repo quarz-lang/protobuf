@@ -71,19 +71,27 @@ class Writer
     raw_fixed(value, 4)
   end
 
-  # A `double` field: refused until a `Float`'s bits can be had
-  # (quarz-lang/quarz#1282).
+  # A `double` field: the value's IEEE 754 binary64 bits, little-endian
+  # (NaN's payload and `-0.0` kept).
   def double(field: Int, value: Float) -> Void
-    # (When #1282 lands: `tag(field, Wire::I64)` and
-    # `raw_fixed(value.to_bits, 8)`.)
-    raise NotImplementedError.new("protobuf: double needs a Float's IEEE 754 bits (quarz-lang/quarz#1282)")
+    tag(field, Wire::I64)
+    raw_fixed(value.to_bits, 8)
   end
 
-  # A `float` field: refused, as [#double].
+  # A `float` field: the value rounded to IEEE 754 binary32 (to nearest,
+  # ties to even), its bits little-endian.
   def float(field: Int, value: Float) -> Void
-    # (When #1282 lands: `tag(field, Wire::I32)` and
-    # `raw_fixed(value.to_bits32, 4)`, the bits unsigned.)
-    raise NotImplementedError.new("protobuf: float needs a Float's IEEE 754 bits (quarz-lang/quarz#1282)")
+    tag(field, Wire::I32)
+    raw_fixed(value.to_bits32, 4)
+  end
+
+  # A packed repeated `double` field.
+  def packed_double(field: Int, values: Array[Float]) -> Void
+    return nil if values.empty?
+    tag(field, Wire::LEN)
+    raw_varint(values.size * 8)
+    values.each { |v| raw_fixed(v.to_bits, 8) }
+    nil
   end
 
   # A `string` field: its UTF-8 bytes.

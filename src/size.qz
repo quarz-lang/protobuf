@@ -54,6 +54,15 @@ module Size
     Size.len(field, n)
   end
 
+  # A `double` field.
+  def self.double(field: Int) -> Int = Size.tag(field) + 8
+
+  # A `float` field.
+  def self.float(field: Int) -> Int = Size.tag(field) + 4
+
+  # A packed repeated `double` field (nothing when empty).
+  def self.packed_double(field: Int, values: Array[Float]) -> Int = values.empty? ? 0 : Size.len(field, values.size * 8)
+
   # A packed repeated `fixed64` field (nothing when empty).
   def self.packed_fixed64(field: Int, values: Array[Int]) -> Int = values.empty? ? 0 : Size.len(field, values.size * 8)
 

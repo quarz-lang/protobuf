@@ -104,11 +104,22 @@ class WriterTest < Test::Case
     assert_equal("0a05120308" + "9601", ok.to_bytes.hex)
   end
 
-  # `double` and `float` are refused until a Float's bits can be had
-  # (quarz-lang/quarz#1282): this test changes when they come.
-  def test_floating_point_is_refused_until_its_bits_can_be_had
-    e = assert_raise(NotImplementedError) { Protobuf::Writer.new.double(1, 1.5) }
-    assert_match(/quarz#1282/, e.message)
-    assert_raise(NotImplementedError) { Protobuf::Writer.new.float(1, 1.5) }
+  # `double` and `float`: IEEE 754's bits, little-endian (1.0 is
+  # 0x3FF0000000000000 and 0x3F800000; 0.1 as binary32 rounds to
+  # 0x3DCCCCCD; -0.0 keeps its sign bit), and their sizes.
+  def test_double_and_float
+    assert_equal("09000000000000f03f", written { |w| w.double(1, 1.0) })
+    assert_equal("090000000000000080", written { |w| w.double(1, -0.0) })
+    assert_equal("099a9999999999b93f", written { |w| w.double(1, 0.1) })
+    assert_equal("09000000000000f07f", written { |w| w.double(1, Float::INFINITY) })
+    assert_equal("0d0000803f", written { |w| w.float(1, 1.0) })
+    assert_equal("0dcdcccc3d", written { |w| w.float(1, 0.1) })
+    assert_equal("0d00000080", written { |w| w.float(1, -0.0) })
+    assert_equal("2210000000000000f03f0000000000000040", written { |w| w.packed_double(4, [1.0, 2.0]) })
+    w = Protobuf::Writer.new
+    w.double(15, 1.5)
+    w.float(16, 1.5)
+    w.packed_double(17, [1.0, 2.0, 3.0])
+    assert_equal(w.size, Protobuf::Size.double(15) + Protobuf::Size.float(16) + Protobuf::Size.packed_double(17, [1.0, 2.0, 3.0]))
   end
 end

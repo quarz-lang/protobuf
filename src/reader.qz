@@ -92,6 +92,12 @@ class Reader
     v
   end
 
+  # The current field's eight bytes as a `double`.
+  def double -> Float = Float.from_bits(fixed64)
+
+  # The current field's four bytes as a `float`.
+  def float -> Float = Float.from_bits32(fixed32)
+
   # The current field's four bytes as a `fixed32` (0 .. 2**32 - 1);
   # [Protobuf.signed32] makes it an `sfixed32`.
   def fixed32 -> Int
