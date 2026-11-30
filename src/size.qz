@@ -2,6 +2,10 @@
 # message's size is the sum of, given to [Writer#message] before its
 # fields.
 #
+# The fixed-size kinds (`bool`, `fixed64`, `fixed32`, `double`,
+# `float`) take the field alone, unlike their [Writer] methods: their
+# size does not depend on the value.
+#
 # ```
 # n = Protobuf::Size.varint(1, 150) + Protobuf::Size.string(2, "testing")
 # n   # => 12

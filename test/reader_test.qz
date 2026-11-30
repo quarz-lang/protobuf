@@ -155,6 +155,77 @@ class ReaderTest < Test::Case
     assert_equal((-0.0).to_bits, r.float.to_bits)
   end
 
+  # protobuf#4: `sint` zigzag-decodes, the Int's bounds included.
+  def test_sint
+    values = [0, -1, 1, -2, 150, -150, Protobuf::Wire::LOW63, Protobuf::Wire::MIN_INT]
+    w = Protobuf::Writer.new
+    values.each_with_index { |v, i| w.sint(i + 1, v) }
+    r = Protobuf::Reader.new(w.to_bytes)
+    assert_equal(values, values.map { |_| r.next; r.sint })
+    # The guide's: 0, 1, 2, 3 as 0, -1, 1, -2; the module's functions
+    # agree.
+    assert_equal(-2, Protobuf.unzigzag(3))
+    assert_equal(-1, Protobuf.signed32(4_294_967_295))
+    assert_equal(-1, reader("0801").tap { |q| q.next }.sint)
+    assert_equal(1, reader("0802").tap { |q| q.next }.sint)
+    # Another wire type is refused, as by `varint`.
+    e = assert_raise(Protobuf::DecodeError) { reader("0d00000000").tap { |q| q.next }.sint }
+    assert_equal(1, e.as(Protobuf::DecodeError).offset)
+  end
+
+  # `bool`: any varint but 0 is true, as protobuf's parsers take it.
+  def test_bool
+    assert_false(reader("0800").tap { |q| q.next }.bool)
+    assert_true(reader("0801").tap { |q| q.next }.bool)
+    assert_true(reader("0802").tap { |q| q.next }.bool)
+    # A ten-byte varint (2**63, what a negative int64 takes).
+    assert_true(reader("08" + "8080808080808080807f".sub("7f", "01")).tap { |q| q.next }.bool)
+    w = Protobuf::Writer.new
+    w.bool(1, true)
+    w.bool(2, false)
+    r = Protobuf::Reader.new(w.to_bytes)
+    assert_equal([true, false], [r.next.number == 1 && r.bool, r.next.number == 2 && r.bool])
+  end
+
+  # Packed doubles and floats, bit for bit; a length that is not a
+  # multiple of 8 or 4 refused with the field's offset.
+  def test_packed_double_and_float
+    nan = Float.from_bits(0x7ff8_0000_0000_0001)
+    values = [1.0, -0.0, 0.1, Float::INFINITY, nan]
+    w = Protobuf::Writer.new
+    w.packed_double(1, values)
+    r = Protobuf::Reader.new(w.to_bytes)
+    r.next
+    assert_equal(values.map(&:to_bits), r.packed_double.map(&:to_bits))
+    # floats: 1.0, -0.0, a NaN with a payload, as binary32 bits.
+    f = reader("0a0c" + "0000803f" + "00000080" + "0100c07f")
+    f.next
+    assert_equal([0x3f80_0000, 0x8000_0000, 0x7fc0_0001], f.packed_float.map(&:to_bits32))
+    g = reader("0a08" + "0000803f" + "ffffffff")
+    g.next
+    assert_equal([0x3f80_0000, 0xffff_ffff], g.packed_fixed32)
+    bad = reader("0a03000000")
+    bad.next
+    e = assert_raise(Protobuf::DecodeError) { bad.packed_float }
+    assert_equal(1, e.as(Protobuf::DecodeError).offset)
+    assert_match(/packed fixed32 field of 3 bytes/, e.message)
+    bad8 = reader("0a0400000000")
+    bad8.next
+    assert_raise(Protobuf::DecodeError) { bad8.packed_double }
+  end
+
+  # `next`: the field, or DecodeError at the end with its offset, where
+  # `next?` gives nil.
+  def test_next_at_the_end
+    r = reader("0801")
+    assert_equal(1, r.next.number)
+    e = assert_raise(Protobuf::DecodeError) { r.next }
+    assert_equal(2, e.as(Protobuf::DecodeError).offset)
+    assert_match(/a field was expected at the message's end/, e.message)
+    assert_nil(reader("").next?)
+    assert_raise(Protobuf::DecodeError) { reader("").next }
+  end
+
   def test_a_range_outside_the_bytes_is_refused
     assert_raise(ArgumentError) { Protobuf::Reader.new(Bytes.from([1, 2]), from: 1, to: 3) }
     assert_raise(ArgumentError) { Protobuf::Reader.new(Bytes.from([1, 2]), max_depth: -1) }
