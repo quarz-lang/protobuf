@@ -1,0 +1,73 @@
+# The wire types, the field number's bound, and Protocol Buffers'
+# encoding constants (https://protobuf.dev/programming-guides/encoding/).
+module Wire
+  # A varint: `int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`,
+  # `bool`, an enum.
+  VARINT = 0
+  # Eight bytes: `fixed64`, `sfixed64`, `double`.
+  I64 = 1
+  # A length and that many bytes: `string`, `bytes`, a message, a
+  # packed repeated field.
+  LEN = 2
+  # Four bytes: `fixed32`, `sfixed32`, `float`.
+  I32 = 5
+
+  # The largest field number.
+  MAX_FIELD = 536_870_911
+
+  # :nodoc:
+  # The smallest Int, whose only bit is the sign bit (written so, as
+  # `1 << 63` overflows).
+  MIN_INT = -9_223_372_036_854_775_807 - 1
+
+  # :nodoc:
+  # The 63 bits below the sign.
+  LOW63 = 9_223_372_036_854_775_807
+end
+
+# A field's number and its wire type ([Wire]), as [Reader#next?] gives
+# them.
+data Field = (number: Int, wire: Int)
+
+# Bytes that are not a well-formed message: what is wrong, and where
+# (the byte offset in the reader's input). It never quotes the bytes.
+class DecodeError < StandardError
+  @offset: Int
+  @reason: String
+
+  def initialize(@reason: String, @offset: Int)
+    super("protobuf: #{@reason} at byte #{@offset}")
+  end
+
+  # The byte offset where it went wrong.
+  def offset -> Int = @offset
+
+  # What went wrong: `truncated varint`, `length past the end`, ...
+  def reason -> String = @reason
+end
+
+# A nested message whose written bytes are not the size given for it
+# ([Writer#message]): a caller's size computed wrong, refused rather than
+# written as a corrupt message.
+class SizeMismatch < ArgumentError
+end
+
+# :nodoc:
+module Zigzag
+  # `n` zigzag-encoded (0, -1, 1, -2 as 0, 1, 2, 3), as the 64 bits of a
+  # `uint64` in an Int.
+  def self.encode(n: Int) -> Int = n >= 0 ? Zigzag.twice(n) : Zigzag.twice(~n) | 1
+
+  # The Int a zigzag-encoded value stands for.
+  def self.decode(z: Int) -> Int
+    half = (z >> 1) & Wire::LOW63
+    (z & 1) == 0 ? half : ~half
+  end
+
+  # `m` (not negative) shifted left by one into 64 bits: its bit 62
+  # becomes the sign bit.
+  def self.twice(m: Int) -> Int
+    low = (m & 0x3fff_ffff_ffff_ffff) << 1
+    ((m >> 62) & 1) == 1 ? low | Wire::MIN_INT : low
+  end
+end

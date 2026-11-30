@@ -1,0 +1,62 @@
+# The bytes each field takes, as [Writer] writes it: what a nested
+# message's size is the sum of, given to [Writer#message] before its
+# fields.
+#
+# ```
+# n = Protobuf::Size.varint(1, 150) + Protobuf::Size.string(2, "testing")
+# n   # => 12
+# ```
+module Size
+  # A varint's bytes alone, without a tag: 10 for a negative Int.
+  def self.varint_value(value: Int) -> Int
+    return 10 if value < 0
+    n = 1
+    x = value
+    while x >= 0x80
+      x = x >> 7
+      n += 1
+    end
+    n
+  end
+
+  # A tag's bytes.
+  def self.tag(field: Int) -> Int = Size.varint_value(field << 3)
+
+  # A varint field.
+  def self.varint(field: Int, value: Int) -> Int = Size.tag(field) + Size.varint_value(value)
+
+  # A `sint32` or `sint64` field.
+  def self.sint(field: Int, value: Int) -> Int = Size.tag(field) + Size.varint_value(Zigzag.encode(value))
+
+  # A `bool` field.
+  def self.bool(field: Int) -> Int = Size.tag(field) + 1
+
+  # A `fixed64` or `sfixed64` field.
+  def self.fixed64(field: Int) -> Int = Size.tag(field) + 8
+
+  # A `fixed32` or `sfixed32` field.
+  def self.fixed32(field: Int) -> Int = Size.tag(field) + 4
+
+  # A `string` field.
+  def self.string(field: Int, value: String) -> Int = Size.len(field, value.bytesize)
+
+  # A `bytes` field.
+  def self.bytes(field: Int, value: Bytes) -> Int = Size.len(field, value.size)
+
+  # A nested message of `size` bytes, with its tag and length.
+  def self.message(field: Int, size: Int) -> Int = Size.len(field, size)
+
+  # A packed repeated varint field (nothing when `values` is empty).
+  def self.packed_varint(field: Int, values: Array[Int]) -> Int
+    return 0 if values.empty?
+    n = 0
+    values.each { |v| n += Size.varint_value(v) }
+    Size.len(field, n)
+  end
+
+  # A packed repeated `fixed64` field (nothing when empty).
+  def self.packed_fixed64(field: Int, values: Array[Int]) -> Int = values.empty? ? 0 : Size.len(field, values.size * 8)
+
+  # :nodoc:
+  def self.len(field: Int, n: Int) -> Int = Size.tag(field) + Size.varint_value(n) + n
+end

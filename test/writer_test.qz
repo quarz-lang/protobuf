@@ -1,0 +1,95 @@
+require "test"
+
+# The writer and Size against the examples of the encoding guide
+# (https://protobuf.dev/programming-guides/encoding/, read 2026-11-30)
+# and the edges of an Int.
+class WriterTest < Test::Case
+  def written(&: (Protobuf::Writer) -> Void) -> String
+    w = Protobuf::Writer.new
+    yield w
+    w.to_bytes.hex
+  end
+
+  # The guide's examples: `a = 150`, `b = "testing"`, a nested message,
+  # zigzag, a packed field.
+  def test_the_guide_s_examples
+    assert_equal("089601", written { |w| w.varint(1, 150) })
+    assert_equal("120774657374696e67", written { |w| w.string(2, "testing") })
+    assert_equal("1a03089601", written { |w| w.message(3, Protobuf::Size.varint(1, 150)) { w.varint(1, 150) } })
+    assert_equal("2206038e029ea705", written { |w| w.packed_varint(4, [3, 270, 86942]) })
+    {0 => "0800", -1 => "0801", 1 => "0802", -2 => "0803", 2_147_483_647 => "08feffffff0f",
+     -2_147_483_648 => "08ffffffff0f"}.each do |n, hex|
+      assert_equal(hex, written { |w| w.sint(1, n) }, n.to_s)
+    end
+  end
+
+  # A negative int64 is ten bytes, its two's complement; the Int's
+  # extremes as varint, zigzag and fixed64.
+  def test_the_edges_of_an_int
+    assert_equal("08ffffffffffffffffff01", written { |w| w.varint(1, -1) })
+    max = 9_223_372_036_854_775_807
+    min = -max - 1
+    assert_equal("08ffffffffffffffff7f", written { |w| w.varint(1, max) })
+    assert_equal("0880808080808080808001", written { |w| w.varint(1, min) })
+    assert_equal("08feffffffffffffffff01", written { |w| w.sint(1, max) })
+    assert_equal("08ffffffffffffffffff01", written { |w| w.sint(1, min) })
+    assert_equal("090100000000000000", written { |w| w.fixed64(1, 1) })
+    assert_equal("09ffffffffffffffff", written { |w| w.fixed64(1, -1) })
+    assert_equal("090000000000000080", written { |w| w.fixed64(1, min) })
+    assert_equal("0dffffffff", written { |w| w.fixed32(1, 4_294_967_295) })
+    assert_equal("0dffffffff", written { |w| w.fixed32(1, -1) })
+    assert_raise(ArgumentError) { written { |w| w.fixed32(1, 4_294_967_296) } }
+    assert_equal("0801", written { |w| w.bool(1, true) })
+    assert_equal("0a00", written { |w| w.bytes(1, Bytes.from_hex("")) })
+  end
+
+  # Field numbers: 1 and the largest; 0 and past it refused.
+  def test_field_numbers
+    assert_equal("f8ffffff0f00", written { |w| w.varint(536_870_911, 0) })
+    assert_raise(ArgumentError) { written { |w| w.varint(0, 1) } }
+    assert_raise(ArgumentError) { written { |w| w.varint(536_870_912, 1) } }
+  end
+
+  # Size agrees with what is written, field by field.
+  def test_size_agrees
+    values = [0, 1, 127, 128, 300, 16_383, 16_384, 2_147_483_647, -1, -9_223_372_036_854_775_807 - 1]
+    values.each do |v|
+      w = Protobuf::Writer.new
+      w.varint(15, v)
+      assert_equal(w.size, Protobuf::Size.varint(15, v), v.to_s)
+      z = Protobuf::Writer.new
+      z.sint(16, v)
+      assert_equal(z.size, Protobuf::Size.sint(16, v), v.to_s)
+    end
+    w = Protobuf::Writer.new
+    w.fixed64(2047, 1)
+    w.fixed32(2048, 1)
+    w.bool(3, false)
+    w.string(4, "héllo")
+    w.bytes(5, Bytes.from([1, 2, 3]))
+    w.packed_varint(6, values)
+    w.packed_fixed64(7, [1, 2])
+    n = Protobuf::Size.fixed64(2047) + Protobuf::Size.fixed32(2048) + Protobuf::Size.bool(3) +
+        Protobuf::Size.string(4, "héllo") + Protobuf::Size.bytes(5, Bytes.from([1, 2, 3])) +
+        Protobuf::Size.packed_varint(6, values) + Protobuf::Size.packed_fixed64(7, [1, 2])
+    assert_equal(w.size, n)
+    assert_equal(0, Protobuf::Size.packed_varint(6, []))
+  end
+
+  # A nested message whose block writes another number of bytes than
+  # its size is refused, naming the field and both counts.
+  def test_a_wrong_size_is_refused
+    w = Protobuf::Writer.new
+    e = assert_raise(Protobuf::SizeMismatch) { w.message(9, 2) { w.varint(1, 150) } }
+    assert_equal("protobuf: field 9's message was given 2 bytes and wrote 3", e.message)
+    assert_raise(ArgumentError) { Protobuf::Writer.new.message(9, -1) { nil } }
+  end
+
+  # `double` and `float` are refused until a Float's bits can be had
+  # (quarz-lang/quarz#1282): this test changes when they come.
+  def test_floating_point_is_refused_until_its_bits_can_be_had
+    e = assert_raise(NotImplementedError) { Protobuf::Writer.new.double(1, 1.5) }
+    assert_match(/quarz#1282/, e.message)
+    assert_raise(NotImplementedError) { Protobuf::Writer.new.float(1, 1.5) }
+  end
+end
