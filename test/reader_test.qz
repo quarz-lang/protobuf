@@ -1,0 +1,142 @@
+require "test"
+
+# The reader: the guide's examples read back, round trips of every
+# writer, and malformed input refused with its offset.
+class ReaderTest < Test::Case
+  def reader(hex: String, max_depth: Int = 64) -> Protobuf::Reader = Protobuf::Reader.new(Bytes.from_hex(hex), max_depth: max_depth)
+
+  def field(r: Protobuf::Reader) -> [Int, Int]
+    f = r.next?.as(Protobuf::Field)
+    [f.number, f.wire]
+  end
+
+  def test_the_guide_s_examples
+    r = reader("089601120774657374696e671a03089601")
+    assert_equal([1, 0], field(r))
+    assert_equal(150, r.varint)
+    assert_equal([2, 2], field(r))
+    assert_equal("testing", r.string)
+    assert_equal([3, 2], field(r))
+    inner = r.message
+    assert_equal([1, 0], field(inner))
+    assert_equal(150, inner.varint)
+    assert_nil(inner.next?)
+    assert_nil(r.next?)
+    p = reader("2206038e029ea705")
+    assert_equal([4, 2], field(p))
+    assert_equal([3, 270, 86942], p.packed_varint)
+    q = reader("2210" + "0100000000000000" + "ffffffffffffffff")
+    field(q)
+    assert_equal([1, -1], q.packed_fixed64)
+    e = refused("2202038e") { |r| field(r); r.packed_varint }
+    assert_equal("truncated varint", e.reason)
+  end
+
+  # Every writer, read back: the Int's extremes included.
+  def test_round_trips
+    max = 9_223_372_036_854_775_807
+    min = -max - 1
+    w = Protobuf::Writer.new
+    [0, 1, 150, -1, max, min].each_with_index { |v, i| w.varint(i + 1, v) }
+    [0, 1, -1, max, min].each_with_index { |v, i| w.sint(i + 11, v) }
+    [0, 1, -1, max, min].each_with_index { |v, i| w.fixed64(i + 21, v) }
+    w.fixed32(31, 4_294_967_295)
+    w.fixed32(32, -2)
+    w.bool(33, true)
+    w.string(34, "héllo")
+    w.bytes(35, Bytes.from([0, 255]))
+    w.message(36, Protobuf::Size.varint(1, 7)) { w.varint(1, 7) }
+    r = Protobuf::Reader.new(w.to_bytes)
+    [0, 1, 150, -1, max, min].each { |v| field(r); assert_equal(v, r.varint) }
+    [0, 1, -1, max, min].each { |v| field(r); assert_equal(v, Protobuf.unzigzag(r.varint)) }
+    [0, 1, -1, max, min].each { |v| field(r); assert_equal(v, r.fixed64) }
+    field(r)
+    assert_equal(4_294_967_295, r.fixed32)
+    field(r)
+    assert_equal(-2, Protobuf.signed32(r.fixed32))
+    field(r)
+    assert_equal(1, r.varint)
+    field(r)
+    assert_equal("héllo", r.string)
+    field(r)
+    assert_equal(Bytes.from([0, 255]), r.bytes)
+    field(r)
+    m = r.message
+    field(m)
+    assert_equal(7, m.varint)
+    assert_nil(r.next?)
+  end
+
+  # Fields not read are skipped, whatever their wire type: an unknown
+  # field costs nothing to the caller.
+  def test_unread_fields_are_skipped
+    r = reader("089601" + "11" + "0102030405060708" + "1d" + "01020304" + "2203010203" + "2802")
+    numbers: Array[Int] = []
+    while (f = r.next?)
+      numbers = numbers.push(f.number)
+    end
+    assert_equal([1, 2, 3, 4, 5], numbers)
+    s = reader("089601" + "2802")
+    field(s)
+    s.skip
+    assert_equal([5, 0], field(s))
+    assert_equal(2, s.varint)
+  end
+
+  def refused(hex: String, max_depth: Int = 64, &: (Protobuf::Reader) -> Void) -> Protobuf::DecodeError
+    assert_raise(Protobuf::DecodeError) { yield reader(hex, max_depth) }.as(Protobuf::DecodeError)
+  end
+
+  # Malformed input: each refusal names what and where, never the bytes.
+  def test_malformed_input
+    e = refused("0896") { |r| field(r); r.varint }
+    assert_equal(["truncated varint", 1], [e.reason, e.offset])
+    e = refused("120774") { |r| field(r); r.string }
+    assert_equal(["length past the end", 1], [e.reason, e.offset])
+    e = refused("08ffffffffffffffffffff01") { |r| field(r); r.varint }
+    assert_equal(["varint over 10 bytes", 1], [e.reason, e.offset])
+    e = refused("0b") { |r| r.next? }
+    assert_equal(["group wire type 3", 0], [e.reason, e.offset])
+    e = refused("0f") { |r| r.next? }
+    assert_equal("unknown wire type 7", e.reason)
+    e = refused("0001") { |r| r.next? }
+    assert_equal("field number 0", e.reason)
+    e = refused("0901020304") { |r| field(r); r.fixed64 }
+    assert_match(/truncated/, e.reason)
+    e = refused("089601") { |r| field(r); r.string }
+    assert_match(/field 1 is not a length/, e.reason)
+    e = refused("0a02ff00") { |r| field(r); r.string }
+    assert_equal("a string that is not UTF-8", e.reason)
+    assert_false(e.message.include?("ff"))
+    # A length that is past the end of a nested message, though within
+    # the outer one, is refused too.
+    e = refused("0a020a05" + "0000000000") { |r| field(r); m = r.message; field(m); m.bytes }
+    assert_equal("length past the end", e.reason)
+  end
+
+  # Nesting: `max_depth` levels are entered, one more is refused.
+  def test_nesting_is_bounded
+    # Three levels: 0a 04 (0a 02 (0a 00)).
+    hex = "0a040a020a00"
+    r = reader(hex, 2)
+    field(r)
+    a = r.message
+    field(a)
+    b = a.message
+    field(b)
+    e = assert_raise(Protobuf::DecodeError) { b.message }
+    assert_match(/nested past/, e.message)
+    ok = reader(hex, 3)
+    field(ok)
+    x = ok.message
+    field(x)
+    y = x.message
+    field(y)
+    assert_nil(y.message.next?)
+  end
+
+  def test_a_range_outside_the_bytes_is_refused
+    assert_raise(ArgumentError) { Protobuf::Reader.new(Bytes.from([1, 2]), from: 1, to: 3) }
+    assert_raise(ArgumentError) { Protobuf::Reader.new(Bytes.from([1, 2]), max_depth: -1) }
+  end
+end

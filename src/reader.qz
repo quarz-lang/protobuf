@@ -1,0 +1,237 @@
+# Reads a message's fields from its bytes, one at a time: [#next?] gives
+# the next field's number and wire type, then one of [#varint],
+# [#fixed64], [#fixed32], [#bytes], [#string] or [#message] reads its
+# value, or [#skip] (or the next [#next?]) passes it. Unknown fields are
+# simply skipped.
+#
+# The input is the network's, so the bounds come before any work:
+#
+# - a length past the end of the message is refused before anything is
+#   copied;
+# - a varint over ten bytes is refused;
+# - a message nested past `max_depth` levels is refused when it is
+#   entered;
+# - field number 0, and the group and reserved wire types (3, 4, 6, 7),
+#   are refused.
+#
+# Each refusal is a [DecodeError] naming the byte offset, never the
+# bytes. A 64-bit unsigned value above 2**63 - 1 is read as the Int of
+# the same 64 bits (negative).
+#
+# ```
+# r = Protobuf::Reader.new(Bytes.from_hex("1a03089601"))
+# r.next?.as(Protobuf::Field).number   # => 3
+# inner = r.message
+# inner.next?.as(Protobuf::Field).number   # => 1
+# inner.varint                              # => 150
+# ```
+class Reader
+  @bytes: Bytes
+  var @pos: Int
+  @end: Int
+  @max_depth: Int
+  # The wire type of the field whose value is not read yet (-1: none).
+  var @pending: Int
+  var @number: Int
+
+  # A reader over `bytes[from...to]` (the whole of it by default),
+  # entering at most `max_depth` levels of nested messages.
+  #
+  # Raises [ArgumentError] for a range outside the bytes, or a negative
+  # `max_depth`.
+  def initialize(@bytes: Bytes, *, @max_depth: Int = 64, from: Int = 0, to: Int? = nil)
+    stop = to || @bytes.size
+    raise ArgumentError.new("protobuf: #{from}...#{stop} is outside #{@bytes.size} bytes") if from < 0 || stop < from || stop > @bytes.size
+    raise ArgumentError.new("protobuf: a negative max_depth") if @max_depth < 0
+    @pos = from
+    @end = stop
+    @pending = -1
+    @number = 0
+  end
+
+  # The next field, or nil at the message's end. The value of a field
+  # not read is skipped first.
+  def next? -> Field?
+    skip if @pending >= 0
+    return nil if @pos >= @end
+    at = @pos
+    tag = read_varint
+    number = (tag >> 3) & Wire::LOW63
+    wire = tag & 7
+    raise DecodeError.new("field number 0", at) if number == 0
+    raise DecodeError.new("field number past #{Wire::MAX_FIELD}", at) if number > Wire::MAX_FIELD
+    unless wire == Wire::VARINT || wire == Wire::I64 || wire == Wire::LEN || wire == Wire::I32
+      raise DecodeError.new(wire == 3 || wire == 4 ? "group wire type #{wire}" : "unknown wire type #{wire}", at)
+    end
+    @pending = wire
+    @number = number
+    Field.new(number, wire)
+  end
+
+  # The current field's varint (an `int32`, `int64`, `uint32`, `uint64`,
+  # `bool` or enum); [Protobuf.unzigzag] makes it a `sint`.
+  def varint -> Int
+    expect(Wire::VARINT, "a varint")
+    read_varint
+  end
+
+  # The current field's eight bytes (`fixed64`, `sfixed64`).
+  def fixed64 -> Int
+    expect(Wire::I64, "eight bytes")
+    need(8)
+    v = 0
+    i = 0
+    while i < 7
+      v |= @bytes[@pos + i] << (8 * i)
+      i += 1
+    end
+    top = @bytes[@pos + 7]
+    v |= (top & 0x7f) << 56
+    v |= Wire::MIN_INT if top >= 0x80
+    @pos += 8
+    v
+  end
+
+  # The current field's four bytes as a `fixed32` (0 .. 2**32 - 1);
+  # [Protobuf.signed32] makes it an `sfixed32`.
+  def fixed32 -> Int
+    expect(Wire::I32, "four bytes")
+    need(4)
+    v = @bytes[@pos] | (@bytes[@pos + 1] << 8) | (@bytes[@pos + 2] << 16) | (@bytes[@pos + 3] << 24)
+    @pos += 4
+    v
+  end
+
+  # The current field's bytes (`bytes`, or a packed field's).
+  def bytes -> Bytes
+    from, to = len
+    @bytes[from...to]
+  end
+
+  # The current field's `string`. Raises [DecodeError] when it is not
+  # UTF-8.
+  def string -> String
+    at = @pos
+    text = bytes.decode?
+    raise DecodeError.new("a string that is not UTF-8", at) if text.nil?
+    text
+  end
+
+  # A reader over the current field's nested message, one level deeper.
+  # Raises [DecodeError] past `max_depth`.
+  def message -> Reader
+    at = @pos
+    raise DecodeError.new("a message nested past the reader's depth", at) if @max_depth == 0
+    from, to = len
+    Reader.new(@bytes, max_depth: @max_depth - 1, from: from, to: to)
+  end
+
+  # The current field's packed varints (a `repeated` varint field, as a
+  # writer packs it): each value within the field's length, the last one
+  # not running past it.
+  def packed_varint -> Array[Int]
+    from, to = len
+    values = Reader.new(@bytes, from: from, to: to)
+    out = Array::Builder[Int].new
+    out << values.read_varint until values.done?
+    out.to_a
+  end
+
+  # :nodoc:
+  # Whether the reader is at its end.
+  def done? -> Bool = @pos >= @end
+
+  # The current field's packed `fixed64` values. Raises [DecodeError]
+  # when its length is not a multiple of 8.
+  def packed_fixed64 -> Array[Int]
+    at = @pos
+    from, to = len
+    raise DecodeError.new("a packed fixed64 field of #{to - from} bytes", at) unless (to - from) % 8 == 0
+    out = Array::Builder[Int].new
+    i = from
+    while i < to
+      v = 0
+      k = 0
+      while k < 7
+        v |= @bytes[i + k] << (8 * k)
+        k += 1
+      end
+      top = @bytes[i + 7]
+      v |= (top & 0x7f) << 56
+      v |= Wire::MIN_INT if top >= 0x80
+      out << v
+      i += 8
+    end
+    out.to_a
+  end
+
+  # Passes the current field's value.
+  def skip -> Void
+    wire = @pending
+    case wire
+    when Wire::VARINT then read_varint
+    when Wire::I64
+      need(8)
+      @pos += 8
+    when Wire::I32
+      need(4)
+      @pos += 4
+    when Wire::LEN then len
+    end
+    @pending = -1
+    nil
+  end
+
+  # :nodoc:
+  # The current field's length-delimited range, checked against the end.
+  def len -> [Int, Int]
+    expect(Wire::LEN, "a length")
+    at = @pos
+    n = read_varint
+    raise DecodeError.new("length past the end", at) if n < 0 || n > @end - @pos
+    from = @pos
+    @pos += n
+    [from, @pos]
+  end
+
+  # :nodoc:
+  def expect(wire: Int, what: String) -> Void
+    raise DecodeError.new("field #{@number} is not #{what} (wire type #{@pending})", @pos) unless @pending == wire
+    @pending = -1
+    nil
+  end
+
+  # :nodoc:
+  def need(n: Int) -> Void
+    raise DecodeError.new("truncated: #{n} bytes needed, #{@end - @pos} left", @pos) if @end - @pos < n
+    nil
+  end
+
+  # :nodoc:
+  # A varint at the position: ten bytes at most, its bits past 64
+  # dropped (as protobuf's parsers do).
+  def read_varint -> Int
+    at = @pos
+    v = 0
+    i = 0
+    while true
+      raise DecodeError.new("truncated varint", at) if @pos >= @end
+      b = @bytes[@pos]
+      @pos += 1
+      if i < 9
+        v |= (b & 0x7f) << (7 * i)
+      elsif i == 9
+        v |= Wire::MIN_INT if (b & 1) == 1
+      end
+      return v if b < 0x80
+      i += 1
+      raise DecodeError.new("varint over 10 bytes", at) if i >= 10
+    end
+  end
+end
+
+# A `sint32` or `sint64` from its zigzag-encoded varint.
+public def unzigzag(value: Int) -> Int = Zigzag.decode(value)
+
+# An `sfixed32` from a `fixed32`'s value.
+public def signed32(value: Int) -> Int = value >= 2_147_483_648 ? value - 4_294_967_296 : value

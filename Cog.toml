@@ -1,0 +1,6 @@
+[cog]
+name = "protobuf"
+version = "0.1.0"
+module = "Protobuf"
+documentation = "https://protobuf.api.quarz.dev"
+repository = "https://github.com/quarz-lang/protobuf"

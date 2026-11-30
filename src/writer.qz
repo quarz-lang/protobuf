@@ -1,0 +1,211 @@
+# Writes a message's fields, each by its number, into bytes. A nested
+# message is written as its tag and its size, then its fields:
+# [#message] takes the size, which [Size] computes, and checks that the
+# fields written in its block take exactly that many bytes.
+#
+# Integers are [Int]s: [#varint] writes an `int32`, `int64`, `uint32`,
+# `uint64` or an enum (a negative one as ten bytes, its two's
+# complement), [#sint] a zigzag-encoded `sint32` or `sint64`. A field
+# with its default value (0, `false`, empty) is written when asked:
+# leaving it out is the caller's choice.
+#
+# ```
+# w = Protobuf::Writer.new
+# w.message(3, Protobuf::Size.varint(1, 150)) { w.varint(1, 150) }
+# w.to_bytes.hex   # => "1a03089601"
+# ```
+class Writer
+  @out: Bytes::Builder
+  # The bytes written: kept here, as a field is cheaper to read than the
+  # builder's size ([#message] reads it twice per message).
+  var @count: Int = 0
+  # Nested messages begun and not yet checked: a block that raised
+  # leaves one open.
+  var @open: Int = 0
+  # Whether a nested message's size was wrong.
+  var @broken: Bool = false
+
+  def initialize
+    @out = Bytes::Builder.new
+  end
+
+  # The bytes written.
+  #
+  # ## Raises
+  #
+  # [SizeMismatch] after a nested message's size was found wrong, and
+  # [ArgumentError] while a nested message is open (its block raised):
+  # the bytes would be a corrupt message, whatever the caller rescued.
+  def to_bytes -> Bytes
+    raise SizeMismatch.new("protobuf: a nested message's size was wrong; the writer holds no valid message") if @broken
+    raise ArgumentError.new("protobuf: #{@open} nested message(s) still open; the writer holds no valid message") if @open != 0
+    @out.to_bytes
+  end
+
+  # How many bytes are written so far.
+  def size -> Int = @count
+
+  # A varint field: an `int32`, `int64`, `uint32`, `uint64` or enum.
+  def varint(field: Int, value: Int) -> Void
+    tag(field, Wire::VARINT)
+    raw_varint(value)
+  end
+
+  # A `sint32` or `sint64` field, zigzag-encoded.
+  def sint(field: Int, value: Int) -> Void = varint(field, Zigzag.encode(value))
+
+  # A `bool` field.
+  def bool(field: Int, value: Bool) -> Void = varint(field, value ? 1 : 0)
+
+  # A `fixed64` or `sfixed64` field: the Int's 64 bits, little-endian.
+  def fixed64(field: Int, value: Int) -> Void
+    tag(field, Wire::I64)
+    raw_fixed(value, 8)
+  end
+
+  # A `fixed32` or `sfixed32` field: the Int's low 32 bits, little-endian.
+  # Raises [ArgumentError] for a value outside -2**31 .. 2**32 - 1.
+  def fixed32(field: Int, value: Int) -> Void
+    raise ArgumentError.new("protobuf: #{value} does not fit 32 bits") if value < -2_147_483_648 || value > 4_294_967_295
+    tag(field, Wire::I32)
+    raw_fixed(value, 4)
+  end
+
+  # A `double` field: refused until a `Float`'s bits can be had
+  # (quarz-lang/quarz#1282).
+  def double(field: Int, value: Float) -> Void
+    # (When #1282 lands: `tag(field, Wire::I64)` and
+    # `raw_fixed(value.to_bits, 8)`.)
+    raise NotImplementedError.new("protobuf: double needs a Float's IEEE 754 bits (quarz-lang/quarz#1282)")
+  end
+
+  # A `float` field: refused, as [#double].
+  def float(field: Int, value: Float) -> Void
+    # (When #1282 lands: `tag(field, Wire::I32)` and
+    # `raw_fixed(value.to_bits32, 4)`, the bits unsigned.)
+    raise NotImplementedError.new("protobuf: float needs a Float's IEEE 754 bits (quarz-lang/quarz#1282)")
+  end
+
+  # A `string` field: its UTF-8 bytes.
+  def string(field: Int, value: String) -> Void
+    tag(field, Wire::LEN)
+    raw_varint(value.bytesize)
+    @out << value
+    @count += value.bytesize
+    nil
+  end
+
+  # A `bytes` field.
+  def bytes(field: Int, value: Bytes) -> Void
+    tag(field, Wire::LEN)
+    raw_varint(value.size)
+    @out << value
+    @count += value.size
+    nil
+  end
+
+  # A nested message of `size` bytes ([Size]), whose fields the block
+  # writes into this writer.
+  #
+  # ## Raises
+  #
+  # [SizeMismatch] when the block wrote another number of bytes than
+  # `size`: the message would be corrupt, and the writer then refuses
+  # [#to_bytes], as it does while a block that raised left the message
+  # open.
+  def message(field: Int, size: Int, &: () -> Void) -> Void
+    # (Small, its refusals in methods of their own: a method that yields
+    # is inlined with its block only under quarz's size bound, so the
+    # check costs a field read and a comparison.)
+    Writer.negative(size) if size < 0
+    tag(field, Wire::LEN)
+    raw_varint(size)
+    before = @count
+    @open += 1
+    yield
+    unless @count - before == size
+      @broken = true
+      Writer.mismatch(field, size, @count - before)
+    end
+    @open -= 1
+    nil
+  end
+
+  # :nodoc:
+  def self.negative(size: Int) -> Nothing
+    raise ArgumentError.new("protobuf: a negative size: #{size}")
+  end
+
+  # :nodoc:
+  def self.mismatch(field: Int, size: Int, wrote: Int) -> Nothing
+    raise SizeMismatch.new("protobuf: field #{field}'s message was given #{size} bytes and wrote #{wrote}")
+  end
+
+  # A packed repeated varint field (`repeated int64` and the like):
+  # one length, then the values.
+  def packed_varint(field: Int, values: Array[Int]) -> Void
+    return nil if values.empty?
+    tag(field, Wire::LEN)
+    n = 0
+    values.each { |v| n += Size.varint_value(v) }
+    raw_varint(n)
+    values.each { |v| raw_varint(v) }
+    nil
+  end
+
+  # A packed repeated `fixed64` or `sfixed64` field.
+  def packed_fixed64(field: Int, values: Array[Int]) -> Void
+    return nil if values.empty?
+    tag(field, Wire::LEN)
+    raw_varint(values.size * 8)
+    values.each { |v| raw_fixed(v, 8) }
+    nil
+  end
+
+  # :nodoc:
+  # A field's tag. Raises [ArgumentError] for a number outside 1 ..
+  # [Wire::MAX_FIELD].
+  def tag(field: Int, wire: Int) -> Void
+    raise ArgumentError.new("protobuf: field number #{field} is outside 1 .. #{Wire::MAX_FIELD}") if field < 1 || field > Wire::MAX_FIELD
+    raw_varint((field << 3) | wire)
+  end
+
+  # :nodoc:
+  # A varint's bytes: a negative Int as its 64 bits, ten bytes.
+  def raw_varint(value: Int) -> Void
+    if value >= 0
+      x = value
+      n = 1
+      while x >= 0x80
+        @out << ((x & 0x7f) | 0x80)
+        x = x >> 7
+        n += 1
+      end
+      @out << x
+      @count += n
+    else
+      # (Nine groups of seven bits, then bit 63 alone: the arithmetic
+      # shift keeps the sign, which the masks drop.)
+      k = 0
+      while k < 9
+        @out << (((value >> (7 * k)) & 0x7f) | 0x80)
+        k += 1
+      end
+      @out << 1
+      @count += 10
+    end
+    nil
+  end
+
+  # :nodoc:
+  # The low `n` bytes of `value`, little-endian.
+  def raw_fixed(value: Int, n: Int) -> Void
+    i = 0
+    while i < n
+      @out << ((value >> (8 * i)) & 0xff)
+      i += 1
+    end
+    @count += n
+    nil
+  end
+end
