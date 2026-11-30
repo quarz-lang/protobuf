@@ -114,9 +114,10 @@ class Writer
   # [#to_bytes], as it does while a block that raised left the message
   # open.
   def message(field: Int, size: Int, &: () -> Void) -> Void
-    # (Small, its refusals in methods of their own: a method that yields
-    # is inlined with its block only under quarz's size bound, so the
-    # check costs a field read and a comparison.)
+    # (Its refusals in methods of their own, to stay under the inliner's
+    # size bound for a method that yields. The check is still dearer
+    # than a field read and a comparison where the block captures a
+    # caller's variables: quarz-lang/quarz#1285.)
     Writer.negative(size) if size < 0
     tag(field, Wire::LEN)
     raw_varint(size)
