@@ -19,13 +19,28 @@ class Writer
   # The bytes written: kept here, as a field is cheaper to read than the
   # builder's size ([#message] reads it twice per message).
   var @count: Int = 0
+  # Nested messages begun and not yet checked: a block that raised
+  # leaves one open.
+  var @open: Int = 0
+  # Whether a nested message's size was wrong.
+  var @broken: Bool = false
 
   def initialize
     @out = Bytes::Builder.new
   end
 
-  # The bytes written so far.
-  def to_bytes -> Bytes = @out.to_bytes
+  # The bytes written.
+  #
+  # ## Raises
+  #
+  # [SizeMismatch] after a nested message's size was found wrong, and
+  # [ArgumentError] while a nested message is open (its block raised):
+  # the bytes would be a corrupt message, whatever the caller rescued.
+  def to_bytes -> Bytes
+    raise SizeMismatch.new("protobuf: a nested message's size was wrong; the writer holds no valid message") if @broken
+    raise ArgumentError.new("protobuf: #{@open} nested message(s) still open; the writer holds no valid message") if @open != 0
+    @out.to_bytes
+  end
 
   # How many bytes are written so far.
   def size -> Int = @count
@@ -95,16 +110,35 @@ class Writer
   # ## Raises
   #
   # [SizeMismatch] when the block wrote another number of bytes than
-  # `size`: the message would be corrupt.
+  # `size`: the message would be corrupt, and the writer then refuses
+  # [#to_bytes], as it does while a block that raised left the message
+  # open.
   def message(field: Int, size: Int, &: () -> Void) -> Void
-    raise ArgumentError.new("protobuf: a negative size: #{size}") if size < 0
+    # (Small, its refusals in methods of their own: a method that yields
+    # is inlined with its block only under quarz's size bound, so the
+    # check costs a field read and a comparison.)
+    Writer.negative(size) if size < 0
     tag(field, Wire::LEN)
     raw_varint(size)
     before = @count
+    @open += 1
     yield
-    wrote = @count - before
-    raise SizeMismatch.new("protobuf: field #{field}'s message was given #{size} bytes and wrote #{wrote}") unless wrote == size
+    unless @count - before == size
+      @broken = true
+      Writer.mismatch(field, size, @count - before)
+    end
+    @open -= 1
     nil
+  end
+
+  # :nodoc:
+  def self.negative(size: Int) -> Nothing
+    raise ArgumentError.new("protobuf: a negative size: #{size}")
+  end
+
+  # :nodoc:
+  def self.mismatch(field: Int, size: Int, wrote: Int) -> Nothing
+    raise SizeMismatch.new("protobuf: field #{field}'s message was given #{size} bytes and wrote #{wrote}")
   end
 
   # A packed repeated varint field (`repeated int64` and the like):

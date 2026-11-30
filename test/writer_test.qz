@@ -85,6 +85,25 @@ class WriterTest < Test::Case
     assert_raise(ArgumentError) { Protobuf::Writer.new.message(9, -1) { nil } }
   end
 
+  # Once a size was wrong, or a block raised inside a message, the
+  # writer gives no bytes: what it holds is a corrupt message, whatever
+  # the caller rescued.
+  def test_no_bytes_after_a_wrong_size_or_a_raised_block
+    w = Protobuf::Writer.new
+    w.varint(1, 1)
+    assert_raise(Protobuf::SizeMismatch) { w.message(9, 2) { w.varint(1, 150) } }
+    e = assert_raise(Protobuf::SizeMismatch) { w.to_bytes }
+    assert_match(/size was wrong/, e.message)
+    r = Protobuf::Writer.new
+    assert_raise(KeyError) { r.message(9, 3) { r.varint(1, 150); raise KeyError.new("half-way") } }
+    o = assert_raise(ArgumentError) { r.to_bytes }
+    assert_match(/1 nested message\(s\) still open/, o.message)
+    # Nested and checked: closed in order, the bytes given.
+    ok = Protobuf::Writer.new
+    ok.message(1, Protobuf::Size.message(2, 3)) { ok.message(2, 3) { ok.varint(1, 150) } }
+    assert_equal("0a05120308" + "9601", ok.to_bytes.hex)
+  end
+
   # `double` and `float` are refused until a Float's bits can be had
   # (quarz-lang/quarz#1282): this test changes when they come.
   def test_floating_point_is_refused_until_its_bits_can_be_had

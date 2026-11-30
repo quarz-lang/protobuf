@@ -33,9 +33,12 @@ skill (run them with `run_in_background`, keep the log and `exit=$?`,
 never use `pgrep -f` with a plain pattern).
 
 - Work on a branch and open a pull request (below); stage files by explicit path.
-- Review the branch's diff with a fresh subagent before the pull request
-  leaves draft (commits on a draft are fine without it), and fix what it
-  finds that needs no decision.
+- Have the branch's diff reviewed by an agent other than its author
+  before the pull request leaves draft (commits on a draft are fine
+  without it): a fresh subagent, or another session that reviews the pull
+  request. One such review is enough; the pull request says which it was.
+  Fix what it finds that needs no decision.
+- Never print secrets (it handles none of its own); tests use made-up values.
 - Do not put a `Claude-Session:` line in commit messages, nor a Claude
   session URL in pull request descriptions.
 
@@ -43,14 +46,14 @@ never use `pgrep -f` with a plain pattern).
 
 - Open a draft pull request as soon as the branch has its first commit,
   while the local checks run: CI then runs in parallel with `quarz test`.
-- Force-pushing after the subagent review or the local checks changed
+- Force-pushing after the review or the local checks changed
   the commits is fine at any stage (amend or rebase as needed, onto
   main too): the merge names the head commit it was approved on.
 - A rebase onto main that applied without conflicts needs no local rerun
   of the full suite: CI runs it on the new head. Rerun the affected tests
   locally when the rebase resolved a conflict or main changed a path the
   branch touches.
-- Mark it ready for review only when the subagent review of the branch's
+- Mark it ready for review only when the review of the branch's
   diff and every local check above have passed; from then on
   review every change, added or rewritten, before pushing it.
 - The description says what was verified.
