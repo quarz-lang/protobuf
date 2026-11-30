@@ -219,7 +219,7 @@ class Reader
   end
 
   # Passes the current field's value.
-  def skip -> Void
+  def skip
     wire = @pending
     case wire
     when Wire::VARINT then read_varint
@@ -232,7 +232,6 @@ class Reader
     when Wire::LEN then len
     end
     @pending = -1
-    nil
   end
 
   # :nodoc:
@@ -248,16 +247,14 @@ class Reader
   end
 
   # :nodoc:
-  def expect(wire: Int, what: String) -> Void
+  def expect(wire: Int, what: String)
     raise DecodeError.new("field #{@number} is not #{what} (wire type #{@pending})", @pos) unless @pending == wire
     @pending = -1
-    nil
   end
 
   # :nodoc:
-  def need(n: Int) -> Void
+  def need(n: Int)
     raise DecodeError.new("truncated: #{n} bytes needed, #{@end - @pos} left", @pos) if @end - @pos < n
-    nil
   end
 
   # :nodoc:
