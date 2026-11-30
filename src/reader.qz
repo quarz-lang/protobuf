@@ -1,8 +1,9 @@
 # Reads a message's fields from its bytes, one at a time: [#next?] gives
-# the next field's number and wire type, then one of [#varint],
-# [#fixed64], [#fixed32], [#bytes], [#string] or [#message] reads its
-# value, or [#skip] (or the next [#next?]) passes it. Unknown fields are
-# simply skipped.
+# the next field's number and wire type ([#next] when one must follow),
+# then one of [#varint], [#sint], [#bool], [#fixed64], [#fixed32],
+# [#double], [#float], [#bytes], [#string], [#message] or a packed
+# field's reader reads its value, or [#skip] (or the next [#next?])
+# passes it. Unknown fields are simply skipped.
 #
 # The input is the network's, so the bounds come before any work:
 #
@@ -20,10 +21,11 @@
 #
 # ```
 # r = Protobuf::Reader.new(Bytes.from_hex("1a03089601"))
-# r.next?.as(Protobuf::Field).number   # => 3
+# r.next.number         # => 3
 # inner = r.message
-# inner.next?.as(Protobuf::Field).number   # => 1
-# inner.varint                              # => 150
+# inner.next.number     # => 1
+# inner.varint          # => 150
+# inner.next?           # => nil
 # ```
 class Reader
   @bytes: Bytes
@@ -68,12 +70,33 @@ class Reader
     Field.new(number, wire)
   end
 
-  # The current field's varint (an `int32`, `int64`, `uint32`, `uint64`,
-  # `bool` or enum); [Protobuf.unzigzag] makes it a `sint`.
+  # The next field, as [#next?] gives it; [DecodeError] (with the
+  # offset) at the message's end. For a field the message must have
+  # (a reader that knows its schema, a test); [#next?] for a loop over
+  # the fields there are.
+  def next -> Field
+    f = next?
+    # (The offset after the value `next?` skipped: the end.)
+    raise DecodeError.new("a field was expected at the message's end", @pos) if f.nil?
+    f
+  end
+
+  # The current field's varint (an `int32`, `int64`, `uint32`, `uint64`
+  # or enum); [#sint] and [#bool] read the other varint kinds
+  # ([Protobuf.unzigzag] makes a varint already read a `sint`).
   def varint -> Int
     expect(Wire::VARINT, "a varint")
     read_varint
   end
+
+  # The current field's `sint32` or `sint64`: its varint zigzag-decoded
+  # (0, 1, 2, 3 as 0, -1, 1, -2).
+  def sint -> Int = Zigzag.decode(varint)
+
+  # The current field's `bool`: any varint but 0 is true, as protobuf's
+  # own parsers take it (a writer sends 1; 2, or a ten-byte varint, is
+  # true as well).
+  def bool -> Bool = varint != 0
 
   # The current field's eight bytes (`fixed64`, `sfixed64`).
   def fixed64 -> Int
@@ -140,6 +163,30 @@ class Reader
     values = Reader.new(@bytes, from: from, to: to)
     out = Array::Builder[Int].new
     out << values.read_varint until values.done?
+    out.to_a
+  end
+
+  # The current field's packed `double` values, bit for bit (NaN's
+  # payload and -0.0 kept). Raises [DecodeError] when its length is not
+  # a multiple of 8.
+  def packed_double -> Array[Float] = packed_fixed64.map { |v| Float.from_bits(v) }
+
+  # The current field's packed `float` values. Raises [DecodeError] when
+  # its length is not a multiple of 4.
+  def packed_float -> Array[Float] = packed_fixed32.map { |v| Float.from_bits32(v) }
+
+  # The current field's packed `fixed32` values (0 .. 2**32 - 1). Raises
+  # [DecodeError] when its length is not a multiple of 4.
+  def packed_fixed32 -> Array[Int]
+    at = @pos
+    from, to = len
+    raise DecodeError.new("a packed fixed32 field of #{to - from} bytes", at) unless (to - from) % 4 == 0
+    out = Array::Builder[Int].new
+    i = from
+    while i < to
+      out << (@bytes[i] | (@bytes[i + 1] << 8) | (@bytes[i + 2] << 16) | (@bytes[i + 3] << 24))
+      i += 4
+    end
     out.to_a
   end
 
