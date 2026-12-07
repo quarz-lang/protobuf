@@ -163,7 +163,7 @@ class Reader
     values = Reader.new(@bytes, from: from, to: to)
     out = Array::Builder[Int].new
     out << values.read_varint until values.done?
-    out.to_a
+    out.drain
   end
 
   # The current field's packed `double` values, bit for bit (NaN's
@@ -187,7 +187,7 @@ class Reader
       out << (@bytes[i] | (@bytes[i + 1] << 8) | (@bytes[i + 2] << 16) | (@bytes[i + 3] << 24))
       i += 4
     end
-    out.to_a
+    out.drain
   end
 
   # :nodoc:
@@ -215,7 +215,7 @@ class Reader
       out << v
       i += 8
     end
-    out.to_a
+    out.drain
   end
 
   # Passes the current field's value.
